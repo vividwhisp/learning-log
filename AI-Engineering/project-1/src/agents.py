@@ -4,11 +4,15 @@ from dotenv import load_dotenv
 from groq import Groq
 
 load_dotenv()
+
 api = os.getenv("GROQ_API_KEY")
 client = Groq(api_key=api)
+
 MAX_ITERATIONS = 5
+
 def get_weather(location : str) -> str:
     return f"the weather in {location} is 0 degrees Celsius. "
+
 def get_time(location: str) -> str:
    return f"The time is 1:30pm in {location}"
 
@@ -28,11 +32,13 @@ TOOLS = {
         }
     }
 }
+
 tool_descriptions = "\n".join(
     f"{name}: {tool['description']}, "
     f"arguments: {tool['parameters']}"
     for name, tool in TOOLS.items()
 )
+
 
 SYSTEM_PROMPT = f"""You are an AI agent that answers user questions using available tools.
 
@@ -64,7 +70,7 @@ RULES:
 - Return one action at a time.
 - Do not include thoughts, explanations, or markdown.
 - Return valid JSON only.
-- If no tool call is needed say that  Don't asnwer questions unrelated to tool calls. Just say "ask somethin from the tools registry"
+- If no tool call is needed say that. Don't asnwer questions unrelated to tool calls. Just say "ask something from the tools registry".
 """
 
 

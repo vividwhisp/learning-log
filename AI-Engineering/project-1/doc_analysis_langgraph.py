@@ -7,7 +7,6 @@ from langchain_core.messages import AnyMessage, SystemMessage, HumanMessage
 from langgraph.graph.message import add_messages
 from langgraph.graph import START, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
-from IPython.display import Image, display
 load_dotenv()
 
 class AgentState(TypedDict):
@@ -121,9 +120,13 @@ react_graph = builder.compile()
 png = react_graph.get_graph(xray=True).draw_mermaid_png()
 with open("graph.png", "wb") as f:
      f.write(png)
-messages = [HumanMessage(content="Divide 6790 by 5")]
-messages = react_graph.invoke({"messages": messages, "input_file": None})
+# messages = [HumanMessage(content="Divide 6790 by 5")]
+# messages = react_graph.invoke({"messages": messages, "input_file": None})
 
-# Show the messages
-for m in messages['messages']:
-    m.pretty_print()
+# # Show the messages
+# for m in messages['messages']:
+#     m.pretty_print()
+
+
+messages = [HumanMessage(content="According to the note provided by Mr. Wayne in the provided images. What's the list of items I should buy for the dinner menu?")]
+messages = react_graph.invoke({"messages": messages, "input_file": "bt.png"})

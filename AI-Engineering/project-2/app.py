@@ -28,9 +28,17 @@ class Plan(BaseModel):
     assumptions: list[str]
     steps: list[PlanStep]
 
+class Reflection(BaseModel):
+    success: bool
+    meets_objective: bool
+    issues: list[str]
+    retry_instruction: str
+    should_replan: bool
+
 class AgentState(TypedDict):
     messages: Annotated[list[AnyMessage], add_messages]
     plan: Plan | None
+    reflection: Reflection | None
 
 chat = ChatGroq(
     model=os.getenv("GROQ_MODEL"),
@@ -39,6 +47,11 @@ chat = ChatGroq(
 )
 planner_model = chat.with_structured_output(
     Plan,
+    method="json_schema",
+    strict=True
+)
+reflection_model = chat.with_structured_output(
+    Reflection,
     method="json_schema",
     strict=True
 )
@@ -72,6 +85,43 @@ def planner(state: AgentState):
 
     return {"plan": plan}
 
+def reflect(state: AgentState):
+    original_query = next(
+        msg.content
+        for msg in state["messages"]
+        if isinstance(msg, HumanMessage)
+    )
+    final_response = state["messages"][-1].content
+    system_prompt = """
+    You are Alfred's reflection component.
+
+    Evaluate whether the assistant's response satisfies the user's objective.
+
+    Rules:
+    - Check whether the response answers the original objective.
+    - Do not mark a task successful if required information is missing.
+    - Identify factual gaps, tool failures, or incomplete work.
+    - If the result is inadequate, provide a specific retry instruction.
+    - Set should_replan to true if the current plan is unsuitable.
+    - Do not execute tools or answer the user.
+    """
+
+    reflection = reflection_model.invoke([
+        ("system", system_prompt),
+        (
+         "human",
+         f"""
+         Original objective:
+         {original_query}
+         
+         Generated plan:
+         {state['plan'].model_dump_json(indent=2)}
+         
+         Assistant's Final response:
+         {final_response}
+         """)
+            ])
+    return {"reflection": reflection}
 
 tools = [guest_info_tool, search_tool, weather_info_tool,hub_stats_tool]
 chat_with_tools = chat.bind_tools(tools)
@@ -79,15 +129,35 @@ chat_with_tools = chat.bind_tools(tools)
 
 
 def assistant(state:AgentState):
-    return {
-        "messages": [chat_with_tools.invoke(state["messages"])],
+    plan = state["plan"]
+    system_prompt = f"""
+    You are Alfred, an AI assistant that executes tasks using available tools.
 
+    Here is the plan generated for the user's objective:
+
+    {plan.model_dump_json(indent=2)}
+    Instructions:
+    - Follow the generated plan when handling the user's request.
+    - Use available tools when a step requires external information or retrieval.
+    - If required information is missing, ask the user instead of guessing.
+    - Do not claim that a step is completed unless you have actually completed it.
+    - Keep your response concise and factual.
+    """
+    messages = [
+        ("system", system_prompt),
+        *state["messages"]
+    ]
+
+    response = chat_with_tools.invoke(messages)
+
+    return {
+        "messages": [response]
     }
 
 builder = StateGraph(AgentState)
 builder.add_node("assistant", assistant)
 builder.add_node("planner",planner)
-
+builder.add_node("reflection")
 builder.add_node("tools", ToolNode(tools))
 
 builder.add_edge(START, "planner")
@@ -102,7 +172,7 @@ alfred = builder.compile()
 response = alfred.invoke({
     "messages": [
         HumanMessage(
-            content="Find information about a guest and tell me their relation."
+            content="Find the relation of 'Dr. Nikola Tesla', in my guests"
         )
     ]
 })

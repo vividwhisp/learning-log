@@ -6,12 +6,11 @@ from langgraph.graph import START, StateGraph
 from langgraph.prebuilt import tools_condition
 from langchain_groq import ChatGroq
 import os
-from tools import DuckDuckGoSearchRun, weather_info_tool, hub_stats_tool
+from tools import search_tool, weather_info_tool, hub_stats_tool
 from retriever import guest_info_tool
 from dotenv import load_dotenv
 load_dotenv()
 
-search_tool = DuckDuckGoSearchRun()
 chat = ChatGroq(
     model=os.getenv("GROQ_MODEL"),
     groq_api_key=os.getenv("GROQ_API_KEY")
@@ -41,7 +40,9 @@ builder.add_conditional_edges(
 builder.add_edge("tools", "assistant")
 alfred = builder.compile()
 
-response = alfred.invoke({"messages": "How's the weather today?"})
+response = response = alfred.invoke({
+    "messages": [HumanMessage(content="Who's the President of India?")]
+})
 
 print("Alfred's Response: ")
 print(response['messages'][-1].content)

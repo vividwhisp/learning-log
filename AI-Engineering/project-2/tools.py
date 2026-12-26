@@ -1,30 +1,9 @@
-import datasets
 import random
-from langchain_core.documents import Document
 from langchain_community.tools import DuckDuckGoSearchRun
 from langchain_core.tools import Tool
 from huggingface_hub import list_models
-guest_dataset = datasets.load_dataset("agents-course/unit3-invitees", split="train")
-
-docs = [
-    Document(
-        page_content="\n".join([
-            f"Name: {guest['name']}",
-            f"Relation: {guest['relation']}",
-            f"Description: {guest['description']}",
-            f"Email: {guest['email']}"
-        ]),
-        metadata = {"name": guest["name"]}
-
-    )
-    for guest in guest_dataset
-]
 
 search_tool = DuckDuckGoSearchRun()
-results = search_tool.invoke(
-    "who's the current President of France?"
-)
-
 def get_weather_info(location: str) -> str:
     """Fetches dummy weather information for a given location."""
 
@@ -60,6 +39,3 @@ hub_stats_tool = Tool(
     func=get_hub_stats,
     description="Fetches the most downloaded model from a specific author on the Hugging Face Hub."
 )
-
-# Example usage
-print(hub_stats_tool.invoke("facebook")) # Example: Get the most downloaded model by Facebook

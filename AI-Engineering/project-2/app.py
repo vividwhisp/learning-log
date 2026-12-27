@@ -1,11 +1,12 @@
 from typing import TypedDict, Annotated, Literal
 from langgraph.graph.message import add_messages
-from langchain_core.messages import AnyMessage, HumanMessage, AIMessage
+from langchain_core.messages import AnyMessage, HumanMessage, AIMessage, ToolMessage
 from langgraph.prebuilt import ToolNode
-from langgraph.graph import START, StateGraph
+from langgraph.graph import START, StateGraph, END
 from langgraph.prebuilt import tools_condition
 from langchain_groq import ChatGroq
 import os
+import re
 import uuid
 from pydantic import BaseModel
 from tools import search_tool, weather_info_tool, hub_stats_tool
@@ -39,6 +40,7 @@ class AgentState(TypedDict):
     messages: Annotated[list[AnyMessage], add_messages]
     plan: Plan | None
     reflection: Reflection | None
+    retry_count : int
 
 chat = ChatGroq(
     model=os.getenv("GROQ_MODEL"),
@@ -54,6 +56,10 @@ reflection_model = chat.with_structured_output(
     Reflection,
     method="json_schema",
     strict=True
+)
+guest_retriever_chat = chat.bind_tools(
+    [guest_info_tool],
+    tool_choice="required"
 )
 
 def planner(state: AgentState):
@@ -91,19 +97,45 @@ def reflect(state: AgentState):
         for msg in state["messages"]
         if isinstance(msg, HumanMessage)
     )
+    tool_evidence = [
+    msg.content
+    for msg in state["messages"]
+    if isinstance(msg, ToolMessage)
+   ]
     final_response = state["messages"][-1].content
     system_prompt = """
     You are Alfred's reflection component.
 
-    Evaluate whether the assistant's response satisfies the user's objective.
+    Evaluate whether the assistant handled the user's original objective
+    correctly, using the actual tool evidence and final response.
 
     Rules:
-    - Check whether the response answers the original objective.
-    - Do not mark a task successful if required information is missing.
-    - Identify factual gaps, tool failures, or incomplete work.
-    - If the result is inadequate, provide a specific retry instruction.
-    - Set should_replan to true if the current plan is unsuitable.
-    - Do not execute tools or answer the user.
+    - Evaluate the original user request, not just whether a tool was called.
+    - Verify factual claims against available evidence.
+    - Never approve unsupported claims or fabricated results.
+    - A task can be successfully handled even if the requested information
+    is unavailable.
+    - If required user input is missing, asking the user for it counts
+    as successful handling.
+    - Do not recommend retries when waiting for user input is necessary.
+    - Do not recommend repeating an identical tool call when it has
+    already failed or produced insufficient evidence.
+    - Recommend retrying only when a concrete alternative action exists.
+    - Set should_replan=True when the current plan is unsuitable.
+    - Distinguish between a task being incomplete and the assistant
+    handling the situation correctly.
+    - Verify that the assistant interpreted the user's original request correctly.
+    - Do not accept an unrelated clarification question as successful handling.
+    - Before asking for additional information, determine whether the
+    available tools can already address the request.
+    - Do not request personal information unless it is genuinely
+    necessary for the requested task.
+    - Asking for clarification counts as successful only when essential
+    information is genuinely missing.
+    - A response must address the user's actual objective, not a different
+    objective invented by the assistant.
+    - Evaluate whether the assistant used the appropriate available tool
+    when tool usage was necessary.
     """
 
     reflection = reflection_model.invoke([
@@ -117,68 +149,181 @@ def reflect(state: AgentState):
          Generated plan:
          {state['plan'].model_dump_json(indent=2)}
          
-         Assistant's Final response:
-         {final_response}
+         Tool Evidence:
+         {tool_evidence}
+
+        Assistant's Final response:
+        {final_response}
          """)
             ])
-    return {"reflection": reflection}
+    return {"reflection": reflection,
+            "retry_count": state.get("retry_count", 0) + 1}
 
 tools = [guest_info_tool, search_tool, weather_info_tool,hub_stats_tool]
 chat_with_tools = chat.bind_tools(tools)
 
 
 
-def assistant(state:AgentState):
+def assistant(state: AgentState):
     plan = state["plan"]
+
+    original_query = next(
+        msg.content
+        for msg in state["messages"]
+        if isinstance(msg, HumanMessage)
+    )
+
+    # Detect a quoted guest name for this test.
+    match = re.search(r"""['"]([^'"]+)['"]""", original_query)
+    guest_name = match.group(1) if match else None
+
+    # Check whether the guest tool was already called
+    # during this request.
+    last_user_index = max(
+        i for i, msg in enumerate(state["messages"])
+        if isinstance(msg, HumanMessage)
+    )
+
+    guest_tool_used = any(
+        isinstance(msg, ToolMessage)
+        and msg.name == "guest_info_retriever"
+        for msg in state["messages"][last_user_index + 1:]
+    )
+
+    reflection_context = ""
+
+    if state.get("reflection"):
+        reflection_context = f"""
+        Previous reflection:
+        {state['reflection'].model_dump_json(indent=2)}
+
+        Follow the retry instruction.
+        Do not repeat the previous mistake.
+        """
+
     system_prompt = f"""
-    You are Alfred, an AI assistant that executes tasks using available tools.
+    You are Alfred, an AI assistant.
 
-    Here is the plan generated for the user's objective:
-
+    Generated plan:
     {plan.model_dump_json(indent=2)}
+
     Instructions:
-    - Follow the generated plan when handling the user's request.
-    - Use available tools when a step requires external information or retrieval.
-    - If required information is missing, ask the user instead of guessing.
-    - Do not claim that a step is completed unless you have actually completed it.
-    - Keep your response concise and factual.
+    - Follow the plan.
+    - Never invent guest information.
+    - Use retrieved evidence when answering guest questions.
+    - If a guest is not found, say so.
+    - If the user has not provided a guest name, ask for it.
+    - Do not claim a task is complete without evidence.
+    - If the requested record is absent from the retrieved evidence,
+    do not recommend repeating the same retrieval.
+    - Treat missing source data as an unrecoverable issue unless
+    another search strategy or new information is available.
+    - Do not retry merely to produce a different answer.
+    - Interpret the user's request according to the available tools and
+    their documented capabilities.
+    - Do not invent a different task when the request is ambiguous.
+    - For questions about a person's relation to a guest, use the
+    guest information retriever.
+    - If the guest is absent from the retrieved records, report that
+    the guest was not found.
+
+    Guest name to look up: {guest_name}
+
+    Previous feedback:
+    {reflection_context}
     """
+
     messages = [
         ("system", system_prompt),
         *state["messages"]
     ]
 
-    response = chat_with_tools.invoke(messages)
+    # Force retrieval when we have a named guest
+    # and have not retrieved that guest yet.
+    if guest_name and not guest_tool_used:
+        response = guest_retriever_chat.invoke(messages)
+    else:
+        response = chat_with_tools.invoke(messages)
 
-    return {
-        "messages": [response]
-    }
+    return {"messages": [response]}
 
 builder = StateGraph(AgentState)
 builder.add_node("assistant", assistant)
 builder.add_node("planner",planner)
-builder.add_node("reflection")
 builder.add_node("tools", ToolNode(tools))
+builder.add_node("reflect", reflect)
 
 builder.add_edge(START, "planner")
 builder.add_edge("planner","assistant")
+
+def route_after_assistant(state: AgentState):
+    last_message = state["messages"][-1]
+
+    if last_message.tool_calls:
+        return "tools"
+
+    return "reflect"
+def route_after_reflection(state: AgentState):
+    reflection = state["reflection"]
+
+    if reflection.success:
+        return "end"
+    if not reflection.retry_instruction:
+        return "end"
+    
+    if state["retry_count"] <= 3:
+        return "end"
+
+    return "retry"
+
 builder.add_conditional_edges(
     "assistant",
-    tools_condition,
+    route_after_assistant,
+    {
+        "tools": "tools",
+        "reflect": "reflect"
+    }
 )
 
 builder.add_edge("tools", "assistant")
+builder.add_conditional_edges(
+    "reflect",
+    route_after_reflection,
+    {
+        "retry":"assistant",
+        "end": END
+    }
+                            
+    )
 alfred = builder.compile()
 response = alfred.invoke({
     "messages": [
         HumanMessage(
-            content="Find the relation of 'Dr. Nikola Tesla', in my guests"
+            content="Find the relation of 'Ada Lovelace'"
         )
-    ]
+    ],
+    "retry_count": 0
 })
 
-print("Generated plan:")
-print(response["plan"].model_dump_json(indent=2))
+# print("Generated plan:")
+# print(response["plan"].model_dump_json(indent=2))
 
 print("\nFinal response:")
 print(response["messages"][-1].content)
+
+print("\nReflection:")
+print(response["reflection"].model_dump_json(indent=2))
+
+print("\n--- EXECUTION TRACE ---")
+
+for message in response["messages"]:
+    print("\n", type(message).__name__)
+    print("Content:", message.content)
+
+    if isinstance(message, AIMessage) and message.tool_calls:
+        print("Tool calls:", message.tool_calls)
+
+print("\nRetry count:", response["retry_count"])
+
+print("\nReflection:")
+print(response["reflection"].model_dump_json(indent=2))

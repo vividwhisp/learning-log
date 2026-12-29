@@ -687,8 +687,12 @@ try:
 
         response = alfred.invoke(
             {
-                "messages": [],
-                "hitl_test": True,
+                "messages": [
+                HumanMessage(
+                    content="Alfred, register a catering request for 200 gala guests."
+                    )
+                ],
+                "reflection_count": 0,
             },
             config=config,
         )

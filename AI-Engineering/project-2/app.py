@@ -79,10 +79,18 @@ class AgentState(TypedDict, total=False):
     plan: Plan
     reflection: Reflection
     reflection_count: int
-    checkpoint_test: bool
-    checkpoint_decision: dict
     approval_status: str
-    hitl_test: bool
+
+
+def _copy_plan(plan: Plan, *, global_status=None, step_status=None) -> Plan:
+    """Return a copy of plan with lifecycle status updated (Day 62/63)."""
+    updated = plan.model_copy(deep=True)
+    if global_status is not None:
+        updated.global_status = global_status
+    if step_status is not None:
+        for step in updated.steps:
+            step.status = step_status
+    return updated
 
 
 # --------------------------------------------------
@@ -136,25 +144,6 @@ def planner(state: AgentState):
         for msg in reversed(state["messages"])
         if isinstance(msg, HumanMessage)
     )
-    if state.get("checkpoint_test"):
-        test_plan = Plan(
-            plan_id="checkpoint-test",
-            objective=query,
-            version=1,
-            global_status="draft",
-            assumptions=["Deterministic checkpoint test."],
-            steps=[
-                PlanStep(
-                    step_id="step-1",
-                    description="Verify checkpoint persistence.",
-                    status="pending",
-                    depends_on=[],
-                    expected_output="Saved plan.",
-                )
-            ],
-        )
-
-        return {"plan": test_plan}
     system_prompt = """
     You are Alfred's planning component.
 
@@ -169,7 +158,7 @@ def planner(state: AgentState):
     - Specify expected outputs.
     - Identify dependencies between steps.
     - Set every step status to pending.
-    - Set global_status to draft.
+    - Set global_status to in_progress.
     - Set version to 1.
     - Record reasonable assumptions.
     - Do not execute tools.
@@ -186,6 +175,8 @@ def planner(state: AgentState):
         ("human", query),
     ])
 
+    # Normalise lifecycle in code; never trust the model for status fields.
+    plan = _copy_plan(plan, global_status="in_progress", step_status="pending")
     return {"plan": plan}
 
 
@@ -208,6 +199,16 @@ def assistant(state: AgentState):
 
         Use this feedback to improve your next attempt.
         Do not repeat the previous mistake.
+        """
+
+    if state.get("approval_status") == "rejected":
+        # Day 63: a rejected batch returns here (not END) so Alfred can
+        # tell the host. Never re-propose the rejected action.
+        reflection_context += """
+        The host REJECTED the proposed state-changing action(s) in the
+        previous tool batch. No tools in that batch were executed.
+        Do NOT retry or re-propose the rejected action. Briefly tell
+        the host it was not done and ask how they would like to proceed.
         """
 
     system_prompt = f"""
@@ -352,9 +353,24 @@ def reflect(state: AgentState):
         ),
     ])
 
+    # Advance plan lifecycle based on the verdict (Day 62 fix).
+    if reflection.success:
+        plan = _copy_plan(
+            state["plan"], global_status="completed", step_status="completed"
+        )
+    elif state.get("reflection_count", 0) + 1 >= 3:
+        plan = _copy_plan(
+            state["plan"], global_status="failed", step_status="failed"
+        )
+    elif reflection.should_replan:
+        plan = _copy_plan(state["plan"], global_status="replanning")
+    else:
+        plan = _copy_plan(state["plan"], global_status="blocked")
+
     return {
         "reflection": reflection,
         "reflection_count": state.get("reflection_count", 0) + 1,
+        "plan": plan,
     }
 
 
@@ -408,7 +424,7 @@ def replan(state: AgentState):
     9. Give every step a unique step_id.
 
     10. Set all revised step statuses to pending.
-        Set global_status to draft.
+        Set global_status to in_progress.
 
     11. Do not execute tools or answer the user.
 
@@ -440,6 +456,9 @@ def replan(state: AgentState):
 
     revised_plan.plan_id = previous_plan.plan_id
     revised_plan.version = previous_plan.version + 1
+    revised_plan = _copy_plan(
+        revised_plan, global_status="in_progress", step_status="pending"
+    )
 
     return {"plan": revised_plan}
 
@@ -518,31 +537,6 @@ def approval_gate(state: AgentState):
 # --------------------------------------------------
 # 8. ROUTING
 # --------------------------------------------------
-def prepare_hitl_test(state: AgentState):
-    return {
-        "messages": [
-            AIMessage(
-                content="",
-                tool_calls=[
-                    {
-                        "name": "create_gala_request",
-                        "args": {
-                            "request_details": "Catering request for 200 gala guests."
-                        },
-                        "id": "hitl-test-call-001",
-                        "type": "tool_call",
-                    }
-                ],
-            )
-        ]
-    }
-
-
-def route_at_start(state: AgentState):
-    if state.get("hitl_test"):
-        return "hitl_test"
-
-    return "planner"
 def route_after_assistant(state: AgentState):
 
     last_message = state["messages"][-1]
@@ -573,167 +567,139 @@ def route_after_reflection(state: AgentState):
     return "end"
 
 def route_after_approval(state: AgentState):
-
+    # Day 63 fix: rejection goes back to the assistant so Alfred can
+    # inform the host, instead of the graph ending silently.
     if state.get("approval_status") == "rejected":
-        return "end"
+        return "assistant"
 
     return "tools"
-
-def route_after_tools(state: AgentState):
-
-    if state.get("hitl_test"):
-        return "end"
-
-    return "assistant"
 # --------------------------------------------------
 # 9. BUILD GRAPH
 # --------------------------------------------------
 
-builder = StateGraph(AgentState)
+def build_graph(checkpointer=None):
+    """Build/compile Alfred. Importing this module has no side effects
+    beyond creating the LLM clients — no I/O, no prompts (Day 63 fix)."""
+    builder = StateGraph(AgentState)
 
-builder.add_node("planner", planner)
-builder.add_node("assistant", assistant)
-builder.add_node("tools", ToolNode(tools))
-builder.add_node("reflect", reflect)
-builder.add_node("replan", replan)
-builder.add_node("approval_gate", approval_gate)
-builder.add_node("prepare_hitl_test", prepare_hitl_test)
+    builder.add_node("planner", planner)
+    builder.add_node("assistant", assistant)
+    builder.add_node("tools", ToolNode(tools))
+    builder.add_node("reflect", reflect)
+    builder.add_node("replan", replan)
+    builder.add_node("approval_gate", approval_gate)
 
-builder.add_conditional_edges(
-    START,
-    route_at_start,
-    {
-        "planner": "planner",
-        "hitl_test": "prepare_hitl_test",
-    },
-)
+    builder.add_edge(START, "planner")
+    builder.add_edge("planner", "assistant")
 
-builder.add_edge("prepare_hitl_test", "approval_gate")
-builder.add_edge("planner", "assistant")
+    builder.add_conditional_edges(
+        "assistant",
+        route_after_assistant,
+        {
+            "approval": "approval_gate",
+            "reflect": "reflect",
+        },
+    )
 
-builder.add_conditional_edges(
-    "assistant",
-    route_after_assistant,
-    {
-        "approval": "approval_gate",
-        "reflect": "reflect",
-    },
-)
+    builder.add_conditional_edges(
+        "approval_gate",
+        route_after_approval,
+        {
+            "tools": "tools",
+            "assistant": "assistant",
+        },
+    )
 
-builder.add_conditional_edges(
-    "approval_gate",
-    route_after_approval,
-    {
-        "tools": "tools",
-        "end": END,
-    },
-)
+    builder.add_edge("tools", "assistant")
 
-builder.add_conditional_edges(
-    "tools",
-    route_after_tools,
-    {
-        "assistant": "assistant",
-        "end": END,
-    },
-)
+    builder.add_conditional_edges(
+        "reflect",
+        route_after_reflection,
+        {
+            "retry": "assistant",
+            "replan": "replan",
+            "end": END,
+        },
+    )
 
-builder.add_conditional_edges(
-    "reflect",
-    route_after_reflection,
-    {
-        "retry": "assistant",
-        "replan": "replan",
-        "end": END,
-    },
-)
-
-builder.add_edge("replan", "assistant")
+    builder.add_edge("replan", "assistant")
+    return builder.compile(checkpointer=checkpointer)
 # --------------------------------------------------
-# 10. SQLITE CHECKPOINTING
+# 10. SQLITE CHECKPOINTING  (Day 63: Unit 5.6)
 # --------------------------------------------------
-conn = sqlite3.connect(
-    "alfred_checkpoints.sqlite",
-    check_same_thread=False,
-)
 
-serde = JsonPlusSerializer(
-    allowed_msgpack_modules=[
-        ("__main__", "Plan"),
-        ("__main__", "PlanStep"),
-        ("__main__", "Reflection"),
-    ]
-)
+def create_checkpointer(db_path: str = "alfred_checkpoints.sqlite"):
+    """Open the SQLite checkpointer. Caller owns the connection."""
+    conn = sqlite3.connect(db_path, check_same_thread=False)
+    serde = JsonPlusSerializer(
+        allowed_msgpack_modules=[
+            (Plan.__module__, "Plan"),
+            (PlanStep.__module__, "PlanStep"),
+            (Reflection.__module__, "Reflection"),
+        ]
+    )
+    return conn, SqliteSaver(conn, serde=serde)
 
-checkpointer = SqliteSaver(
-    conn,
-    serde=serde,
-)
 
-alfred = builder.compile(checkpointer=checkpointer)
+# --------------------------------------------------
+# 11. CLI  (only runs as a script; start/resume demo of Unit 5.6)
+# --------------------------------------------------
 
-THREAD_ID = input("Enter thread ID: ").strip()
+def _last_ai_text(state) -> str:
+    for msg in reversed(state.get("messages", [])):
+        if isinstance(msg, AIMessage) and msg.content:
+            return str(msg.content)
+    return "(no final message)"
 
-config = {
-    "configurable": {
-        "thread_id": THREAD_ID
-    }
-}
 
-try:
-    mode = input("Choose mode (start/resume): ").strip().lower()
+def main():
+    conn, checkpointer = create_checkpointer()
+    alfred = build_graph(checkpointer=checkpointer)
+    try:
+        thread_id = input("Enter thread ID: ").strip()
+        config = {"configurable": {"thread_id": thread_id}}
+        mode = input("Choose mode (start/resume): ").strip().lower()
 
-    if mode == "start":
-
-        response = alfred.invoke(
-            {
-                "messages": [
-                HumanMessage(
-                    content="Alfred, register a catering request for 200 gala guests."
-                    )
-                ],
-                "reflection_count": 0,
-            },
-            config=config,
-        )
-
-        snapshot = alfred.get_state(config)
-
-        print("\nAlfred's execution is paused.")
-        print("Saved state:", snapshot.values)
-        print("Next nodes:", snapshot.next)
-
-        print("\nClose Alfred and restart the application.")
-        print("Use the same thread ID and choose resume.")
-
-    elif mode == "resume":
-
-        snapshot = alfred.get_state(config)
-
-        if not snapshot.next:
-            print("No interrupted execution found for this thread.")
-
+        if mode == "start":
+            query = input("Request for Alfred [Enter = catering demo]: ").strip()
+            query = query or "Alfred, register a catering request for 200 gala guests."
+            result = alfred.invoke(
+                {"messages": [HumanMessage(content=query)], "reflection_count": 0},
+                config=config,
+            )
+        elif mode == "resume":
+            snapshot = alfred.get_state(config)
+            if not snapshot.next:
+                print("No interrupted execution found for this thread.")
+                return
+            result = snapshot.values
         else:
-            decision = input("Approve this action? (yes/no): ").strip().lower()
+            print("Invalid mode.")
+            return
 
+        # A graph paused at interrupt() has next nodes; resume it in-process.
+        # To prove restart-resume, quit here and re-run with mode=resume.
+        snapshot = alfred.get_state(config)
+        if snapshot.next:
+            print("\nAlfred's execution is paused at:", snapshot.next)
+            print("Saved state:", snapshot.values)
+            print("\nClose Alfred and restart with the same thread ID, mode=resume,"
+                  " to prove checkpoint persistence — or press Enter to approve here.")
+            decision = input("Approve this action? (yes/no) [Enter = quit]: ").strip().lower()
             if decision not in ("yes", "no"):
-                print("Invalid decision. Enter yes or no.")
+                print("Paused state saved. Restart with mode=resume to continue.")
+                return
+            result = alfred.invoke(
+                Command(resume={"approved": decision == "yes"}), config=config
+            )
 
-            else:
-                response = alfred.invoke(
-                    Command(resume={"approved": decision == "yes"}),
-                    config=config,
-                )
+        print("\nExecution completed.")
+        print("Approval status:", result.get("approval_status"))
+        print("Plan status:", getattr(result.get("plan"), "global_status", None))
+        print("Alfred:", _last_ai_text(result))
+    finally:
+        conn.close()
 
-                snapshot = alfred.get_state(config)
 
-                print("\nExecution completed.")
-                print("Approval status:", snapshot.values.get("approval_status"))
-                print("Final state:", snapshot.values)
-                print("Next nodes:", snapshot.next)
-
-    else:
-        print("Invalid mode.")
-
-finally:
-    conn.close()
+if __name__ == "__main__":
+    main()

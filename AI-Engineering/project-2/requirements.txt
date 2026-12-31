@@ -1,0 +1,14 @@
+# Alfred agent (Module 5, Days 57-63) — recreate with:
+#   python -m venv .venv && .venv/bin/pip install -r requirements.txt
+langgraph==1.3.3
+langgraph-checkpoint-sqlite==3.2.0
+langchain-core==1.9.4
+langchain-community==0.4.2
+langchain-groq==1.2.1
+groq==1.7.0
+ddgs==9.16.1
+datasets==5.2.0
+huggingface-hub==2.7.0
+pydantic==2.14.4
+python-dotenv==1.2.4
+pytest==9.2.0
